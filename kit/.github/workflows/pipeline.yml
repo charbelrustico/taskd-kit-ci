@@ -1,0 +1,199 @@
+name: Pipeline
+
+# Pull request vers develop ou main : le job "check" vérifie, rien n'est déployé.
+# Push sur develop : check puis déploiement dev.
+# Push sur main (fusion de la pull request develop -> main) : check puis déploiement prod.
+# Le même fichier sert au frontend et au backend : COMPONENT, dans deploy/deploy.env, décide.
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+  push:
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Valeurs factices pour que "pnpm build" fonctionne sans serveur (frontend).
+      API_URL: https://api.example.invalid
+      NEXT_PUBLIC_APP_URL: http://localhost:3000
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+      - name: Install Node from .nvmrc
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Lint
+        run: pnpm lint
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Prerequisites (deploy.env, Dockerfile, Compose, secrets, unit test conventions)
+        run: bash deploy/deploy.sh check
+      - name: Unit tests with coverage thresholds
+        run: pnpm test:coverage
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+      - name: Build
+        run: pnpm build
+      - name: Build Docker image without pushing
+        run: |
+          source <(bash deploy/deploy.sh export dev)
+          docker build \
+            --file "deploy/docker/Dockerfile.${COMPONENT}" \
+            --build-arg "NODE_VERSION=$(tr -d 'v \r\n' < .nvmrc)" \
+            --tag taskd-check:ci .
+
+  deploy:
+    name: deploy
+    needs: check
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: deploy-${{ github.ref_name }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Compute deployment values
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then TARGET_ENV="prod"; else TARGET_ENV="dev"; fi
+          bash deploy/deploy.sh export "$TARGET_ENV" >> "$GITHUB_ENV"
+          source <(bash deploy/deploy.sh export "$TARGET_ENV")
+          echo "IMAGE_TAG=${PROJECT}:${COMMIT_SHA:0:7}" >> "$GITHUB_ENV"
+
+      - name: Prepare SSH access and secrets
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DB_PASSWORD_DEV: ${{ secrets.DB_PASSWORD_DEV }}
+          DB_PASSWORD_PROD: ${{ secrets.DB_PASSWORD_PROD }}
+          JWT_SECRET_DEV: ${{ secrets.JWT_SECRET_DEV }}
+          JWT_SECRET_PROD: ${{ secrets.JWT_SECRET_PROD }}
+        run: |
+          for name in SSH_PRIVATE_KEY SSH_HOST SSH_USER; do
+            [[ -n "${!name}" ]] || { echo "::error::Le secret $name est absent (Settings, Secrets and variables, Actions)"; exit 1; }
+          done
+
+          if [[ "$TARGET_ENV" == "prod" ]]; then
+            DB_PASSWORD="$DB_PASSWORD_PROD"; JWT_SECRET="$JWT_SECRET_PROD"; DB_SECRET_NAME="DB_PASSWORD_PROD"
+          else
+            DB_PASSWORD="$DB_PASSWORD_DEV"; JWT_SECRET="$JWT_SECRET_DEV"; DB_SECRET_NAME="DB_PASSWORD_DEV"
+          fi
+
+          if [[ "$COMPONENT" == "backend" ]]; then
+            [[ -n "$DB_PASSWORD" ]] || { echo "::error::Le secret $DB_SECRET_NAME est absent"; exit 1; }
+            [[ "$DB_PASSWORD" =~ ^[A-Za-z0-9_-]+$ ]] \
+              || { echo "::error::$DB_SECRET_NAME ne doit contenir que des lettres, des chiffres, - ou _"; exit 1; }
+          fi
+          if [[ -n "$JWT_SECRET" && ! "$JWT_SECRET" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::Le secret JWT ne doit contenir que des lettres, des chiffres, - ou _"; exit 1
+          fi
+
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          {
+            echo "Host target"
+            echo "  HostName $SSH_HOST"
+            echo "  User $SSH_USER"
+            echo "  IdentityFile ~/.ssh/id_deploy"
+            echo "  BatchMode yes"
+            echo "  StrictHostKeyChecking accept-new"
+            echo "  ControlMaster auto"
+            echo "  ControlPath ~/.ssh/cm-%r@%h:%p"
+            echo "  ControlPersist 60"
+            echo "  ConnectTimeout 15"
+            echo "  ServerAliveInterval 15"
+            echo "  ServerAliveCountMax 2"
+          } > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+          # Fichier .env distant, préparé ici et envoyé plus bas (jamais écrit dans le dépôt).
+          # COOKIE_SECURE passera à true quand le HTTPS sera annoncé par l'équipe de guidage.
+          {
+            echo "NODE_ENV=production"
+            echo "COOKIE_SECURE=false"
+            if [[ "$COMPONENT" == "backend" ]]; then
+              echo "POSTGRES_USER=taskd"
+              echo "POSTGRES_DB=taskd"
+              echo "POSTGRES_PASSWORD=${DB_PASSWORD}"
+              echo "DATABASE_URL=postgresql://taskd:${DB_PASSWORD}@db:5432/taskd"
+              echo "CORS_ORIGIN=http://${SSH_HOST}:${PEER_PORT}"
+            else
+              echo "API_URL=http://${SSH_HOST}:${PEER_PORT}"
+              echo "NEXT_PUBLIC_APP_URL=http://${SSH_HOST}:${HOST_PORT}"
+            fi
+            [[ -z "$JWT_SECRET" ]] || echo "JWT_SECRET=${JWT_SECRET}"
+          } > "$RUNNER_TEMP/remote.env"
+          chmod 600 "$RUNNER_TEMP/remote.env"
+          echo "SSH_HOST_VALUE=${SSH_HOST}" >> "$GITHUB_ENV"
+
+      - name: Build image
+        run: |
+          docker build \
+            --file "deploy/docker/Dockerfile.${COMPONENT}" \
+            --build-arg "NODE_VERSION=$(tr -d 'v \r\n' < .nvmrc)" \
+            --build-arg "NEXT_PUBLIC_APP_URL=http://${SSH_HOST_VALUE}:${HOST_PORT}" \
+            --build-arg "API_URL=http://${SSH_HOST_VALUE}:${PEER_PORT}" \
+            --tag "$IMAGE_TAG" .
+
+      - name: Send image and files to the server
+        run: |
+          ssh target "mkdir -p ~/$REMOTE_DIR"
+          docker save "$IMAGE_TAG" | gzip | ssh target "gunzip | docker load"
+          scp deploy/compose.yml deploy/deploy.sh deploy/deploy.env "target:~/$REMOTE_DIR/"
+          ssh target "umask 077 && cat > ~/$REMOTE_DIR/.env" < "$RUNNER_TEMP/remote.env"
+
+      - name: Back up (prod), migrate, deploy and check health on the server
+        run: ssh target "cd ~/$REMOTE_DIR && bash ./deploy.sh remote '$TARGET_ENV' '$IMAGE_TAG'"
+
+      - name: Check that the port is reachable from the internet
+        run: |
+          for attempt in 1 2 3; do
+            if curl -fsS --max-time 10 "http://${SSH_HOST_VALUE}:${HOST_PORT}${HEALTH_PATH}" > /dev/null; then
+              echo "Le port ${HOST_PORT} répond depuis l'extérieur"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::warning::Déploiement réussi sur le serveur, mais le port ${HOST_PORT} ne répond pas depuis l'extérieur (pare-feu ?). Voir l'administrateur."
+
+      - name: Deployment summary
+        if: always()
+        run: |
+          {
+            echo "### Déploiement ${TARGET_ENV}"
+            echo "- Projet : \`${PROJECT}\`"
+            echo "- Image : \`${IMAGE_TAG}\`"
+            echo "- Port : ${HOST_PORT}"
+            echo "- Commit : \`${GITHUB_SHA:0:7}\`"
+            echo "- Résultat : ${{ job.status }}"
+          } >> "$GITHUB_STEP_SUMMARY"

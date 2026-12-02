@@ -1,0 +1,35 @@
+# Backend NestJS (ou tout service Node compilé vers dist/main.js). Contexte de build : la racine du dépôt.
+# Prérequis : "packageManager": "pnpm@x.y.z" dans package.json, pnpm-lock.yaml, script "build".
+ARG NODE_VERSION=24
+
+FROM node:${NODE_VERSION}-alpine AS dependencies
+WORKDIR /app
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml* ./
+RUN pnpm install --frozen-lockfile
+
+FROM node:${NODE_VERSION}-alpine AS build
+WORKDIR /app
+RUN corepack enable
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY . .
+# Le dossier migrations/ doit exister pour la copie finale, même s'il est vide.
+RUN mkdir -p migrations && pnpm build
+
+FROM node:${NODE_VERSION}-alpine AS production-dependencies
+WORKDIR /app
+RUN corepack enable
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml* ./
+RUN pnpm install --frozen-lockfile --prod
+
+FROM node:${NODE_VERSION}-alpine AS final
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=production-dependencies /app/node_modules ./node_modules
+COPY --from=build /app/dist ./dist
+COPY --from=build /app/migrations ./migrations
+COPY package.json ./
+RUN chown -R node:node /app
+USER node
+# Si votre build produit un autre fichier (par exemple dist/src/main.js), changez-le ici.
+CMD ["node", "dist/main.js"]

@@ -1,0 +1,14 @@
+.git
+.github
+deploy
+node_modules
+dist
+.next
+coverage
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_*
+.ssh

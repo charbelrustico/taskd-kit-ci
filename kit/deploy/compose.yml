@@ -1,0 +1,46 @@
+services:
+  app:
+    image: "${IMAGE_TAG:?IMAGE_TAG is set by the pipeline}"
+    ports:
+      - "${HOST_PORT:?HOST_PORT is set by the pipeline}:${APP_PORT:-3000}"
+    # Les variables de l'application viennent du fichier .env généré par le pipeline.
+    env_file:
+      - .env
+    environment:
+      PORT: "${APP_PORT:-3000}"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:${APP_PORT:-3000}${HEALTH_PATH:-/health}"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      db:
+        condition: service_healthy
+        required: false
+    restart: unless-stopped
+
+  # Le service db n'existe que pour un dépôt backend (profil "db").
+  # Il ne publie aucun port : seul le service app le joint, par le nom "db".
+  db:
+    profiles:
+      - db
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-taskd}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-}"
+      POSTGRES_DB: "${POSTGRES_DB:-taskd}"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "${POSTGRES_USER:-taskd}" -d "${POSTGRES_DB:-taskd}"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  db-data:
